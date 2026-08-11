@@ -178,6 +178,16 @@ export default function App() {
   const [services, setServices] = useState<MicrokernelService[]>([]);
   const [walLogs, setWalLogs] = useState<WalLogEntry[]>([]);
   const [systemMetrics, setSystemMetrics] = useState<SlsSystemMetrics>(INITIAL_METRICS);
+  // The architecture the connected kernel was compiled for, from /api/health's
+  // `arch` (net/http.c derives it from __x86_64__ / __aarch64__ / __riscv, so
+  // it cannot disagree with the binary actually running).
+  //
+  // null until a poll returns it, and null is rendered as NOTHING rather than
+  // as "x86-64" or "unknown". A kernel built before this field existed omits
+  // it, and defaulting would put a confident architecture in the status bar on
+  // the strength of a missing value -- which is exactly the case where the
+  // label is most likely to be wrong and least likely to be questioned.
+  const [kernelArch, setKernelArch] = useState<string | null>(null);
   // Navigator-Parity Gap Roadmap Phase 2: previous poll's raw cumulative
   // cpu_idle_ticks/cpu_total_ticks, kept in a ref (not React state) since it's
   // never rendered directly -- only used to diff against the next poll's
@@ -475,6 +485,17 @@ export default function App() {
         if (healthRes?.uptime_ticks != null) {
           const uptimeSec = Math.floor(healthRes.uptime_ticks / 100);
           setSystemMetrics(prev => ({ ...prev, uptimeSeconds: uptimeSec }));
+        }
+
+        // ── Kernel architecture ──────────────────────────────────────────────
+        // Only set when the field is a non-empty string. A failed fetch makes
+        // healthRes null (the .catch above), and clearing the label on one bad
+        // poll would flicker it away every time the network hiccups -- the
+        // architecture of a running kernel is the one thing on this bar that
+        // cannot change without a reboot, so a stale value is safer than a
+        // blank one.
+        if (typeof healthRes?.arch === "string" && healthRes.arch.length > 0) {
+          setKernelArch(healthRes.arch);
         }
 
         // ── Tier distribution → system metrics ───────────────────────────────
@@ -1271,6 +1292,19 @@ export default function App() {
               <span className="text-[9px] font-mono border border-cyan-400/25 text-cyan-400 px-1.5 py-0.5 rounded uppercase tracking-wider">
                 Active Kernel
               </span>
+              {/* Rendered only once a poll has told us. See kernelArch's
+                  declaration: no fallback string, because a wrong architecture
+                  here would be believed. Styled white/40 rather than cyan so it
+                  reads as a fact about the build, not a status like the two
+                  badges beside it. */}
+              {kernelArch && (
+                <span
+                  className="text-[9px] font-mono border border-white/15 text-white/50 px-1.5 py-0.5 rounded uppercase tracking-wider"
+                  title={`Kernel compiled for ${kernelArch} (GET /api/health -> arch)`}
+                >
+                  {kernelArch}
+                </span>
+              )}
             </div>
             <h1 className="text-3xl font-serif italic text-white tracking-tight leading-tight mt-1 flex items-center gap-2">
               AeroSLS
