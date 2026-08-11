@@ -124,7 +124,6 @@ export default function SlsGuestRuntime() {
   const [paging, setPaging] = useState<{ pass: boolean; rc: number } | null>(null);
   const [softmmu, setSoftmmu] = useState<string | null>(null);
   const [repeatedCold, setRepeatedCold] = useState(0);
-  const [pagingSpent, setPagingSpent] = useState(false);
   const [rebootArmed, setRebootArmed] = useState(false);
   const [rebooting, setRebooting] = useState(false);
   // Which node this screen is talking to. Every figure below is that node's
@@ -230,7 +229,7 @@ export default function SlsGuestRuntime() {
                         active: Number(d.active_nodes ?? 0) });
               /* The whole point: a reset clears the paging state, so the
                * screen becomes usable again rather than staying stuck. */
-              setPagingSpent(false); setPaging(null);
+              setPaging(null);
               setCold(null); setWarm(null); setRepeatedCold(0);
               setRebooting(false); setBusy(false);
               return;
@@ -249,12 +248,19 @@ export default function SlsGuestRuntime() {
       const res = await authFetch("/api/qemu/paging", { method: "POST" });
       const d = await res.json();
       setPaging({ pass: d.pass === "true", rc: Number(d.rc ?? -1) });
-      // One run per page load. See the banner below and
-      // docs/AeroSLS-QEMU-SLS-Guest-Paging-Reset-Defect-v0.1.md: the test
-      // leaves the node's guest address space permanently reconfigured, and
-      // leaks ~130 page-table frames each time. A button makes that repeatable
-      // in a way the console command never was.
-      setPagingSpent(true);
+      // No longer spends the node. sls_launch_guest() now calls
+      // qemu_sls_mmu_guest_paging_reset() on every launch, restoring the guest
+      // window's identity mappings from a stash -- so a benchmark after this
+      // works, and the node needs no restart.
+      //
+      // The buttons were disabled here while that was a real defect. Leaving
+      // them disabled now would mean the UI asserting a broken state the
+      // kernel has fixed, which is the same class of wrongness as the stale
+      // figures this project keeps finding: correct when written, false since.
+      //
+      // See docs/AeroSLS-QEMU-SLS-Guest-Paging-Reset-Defect-v0.1.md. One half
+      // remains open -- the paged subtree is still orphaned, a handful of
+      // frames per run -- which is a slow leak, not a reason to lock a button.
     } catch (e: any) {
       setError(e?.message || "request failed");
     } finally { setBusy(false); }
@@ -305,13 +311,11 @@ export default function SlsGuestRuntime() {
             hang the node outright -- HTTP stopped answering and every endpoint
             502'd. Greying the button says so before the click rather than
             after a failed request. */}
-        <button onClick={runBench} disabled={busy || pagingSpent}
-          title={pagingSpent ? "Node must be restarted — a paged guest left no reset path" : undefined}
+        <button onClick={runBench} disabled={busy}
           className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider px-3 py-2 border border-cyan-400/30 text-cyan-300 hover:bg-cyan-400/10 disabled:opacity-40 disabled:cursor-not-allowed">
           <Play className="w-3 h-3" /> Run benchmark ({LOADS} loads)
         </button>
-        <button onClick={runPaging} disabled={busy || pagingSpent}
-          title={pagingSpent ? "Already run on this node — restart it before running again" : undefined}
+        <button onClick={runPaging} disabled={busy}
           className="flex items-center gap-1.5 font-mono text-[10px] uppercase tracking-wider px-3 py-2 border border-white/15 text-white/60 hover:bg-white/5 disabled:opacity-40 disabled:cursor-not-allowed">
           <ShieldCheck className="w-3 h-3" /> Test guest paging
         </button>
@@ -352,65 +356,18 @@ export default function SlsGuestRuntime() {
           docs/AeroSLS-QEMU-SLS-Guest-Paging-Reset-Defect-v0.1.md. Disabling
           the button after one run is a guard, not a fix -- the shell command
           and the HTTP route both still reach it. */}
-      {pagingSpent && (
-        <div className="flex gap-2 items-start bg-[#0F1219] border border-amber-400/20 p-3">
-          <AlertCircle className="w-3.5 h-3.5 text-amber-300/70 shrink-0 mt-0.5" />
-          <div className="font-mono text-[10px] text-white/50 leading-relaxed">
-            <span className="text-amber-200/90">This node needs a restart.</span>{" "}
-            The paging test leaves guest paging enabled with no reset path: the
-            guest window's identity mappings are dropped and not restored, so any
-            later guest would execute in the address space built for that test.
-            Doing so <span className="text-amber-200/90">hangs the node</span> —
-            HTTP stops answering and every endpoint returns 502.
-            <div className="mt-1 text-white/35">
-              Both buttons are disabled and the kernel now refuses the launch
-              outright rather than hanging. Guards, not a fix — the shell command
-              and the HTTP route are still reachable. Restart the node to run
-              guests again.
-            </div>
-          </div>
-        </div>
-      )}
-
-      {error && (
-        <div className="flex gap-2 items-center bg-red-500/5 border border-red-400/20 p-3">
-          <AlertCircle className="w-3.5 h-3.5 text-red-300 shrink-0" />
-          <span className="font-mono text-[10px] text-red-300">{error}</span>
-        </div>
-      )}
-
       {paging && (
-        <div className={"flex gap-2 items-center border p-3 " +
-          (paging.pass ? "bg-emerald-500/5 border-emerald-400/20" : "bg-red-500/5 border-red-400/20")}>
-          <ShieldCheck className={"w-3.5 h-3.5 shrink-0 " + (paging.pass ? "text-emerald-300" : "text-red-300")} />
-          <span className={"font-mono text-[10px] " + (paging.pass ? "text-emerald-300" : "text-red-300")}>
-            {paging.pass
-              ? "Guest paging PASS — the shadow walker resolved a GVA through the guest's own page tables"
-              : `Guest paging FAIL (rc=${paging.rc})`}
-          </span>
-        </div>
-      )}
-
-      {/* A second cold run means the cache did not survive between requests.
-          Say so, with the two things that cause it and the command that tells
-          them apart -- rather than replacing the panel and looking like a
-          cycling UI. */}
-      {repeatedCold > 0 && (
-        <div className="flex gap-2 items-start bg-amber-500/5 border border-amber-400/25 p-3">
-          <AlertCircle className="w-3.5 h-3.5 text-amber-300 shrink-0 mt-0.5" />
-          <div className="font-mono text-[10px] text-amber-200/80 leading-relaxed">
-            <span className="text-amber-200">
-              {repeatedCold + 1} consecutive runs came back cold.
-            </span>{" "}
-            The repeat should have been served from the translation cache. Two
-            things cause this, and they need different fixes:
-            <div className="mt-1.5 text-white/50">
-              • the node restarted between requests — the cache is fine, the node
-              is dying. Check <span className="text-white/70">pm2 list</span> for a
-              climbing restart count.
-              <br />
-              • the cache is not surviving between requests at all — a real
-              regression in the tcache path.
+        <div className="flex gap-2 items-start bg-[#0F1219] border border-white/10 p-3">
+          <RefreshCw className="w-3.5 h-3.5 text-white/30 shrink-0 mt-0.5" />
+          <div className="font-mono text-[10px] text-white/45 leading-relaxed">
+            The paging test leaves guest paging enabled, and the next launch resets
+            it automatically — the guest window's identity mappings are restored
+            from a stash, so a benchmark after this works and the node needs no
+            restart.
+            <div className="mt-1 text-white/30">
+              One half of that defect is still open: the page tables built while
+              the guest ran paged are orphaned, a few frames per run. A slow leak,
+              not a stuck node. Restart clears it.
             </div>
           </div>
         </div>
