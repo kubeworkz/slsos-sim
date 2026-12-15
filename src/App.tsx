@@ -51,6 +51,7 @@ import SlsGuestRuntime from "./components/SlsGuestRuntime";
 import SlsVectorStore from "./components/SlsVectorStore";
 import SlsTenantPartitionManager from "./components/SlsTenantPartitionManager";
 import SlsClusterView from "./components/SlsClusterView";
+import SlsPosixEnvironments from "./components/SlsPosixEnvironments";
 
 import {
   Layers,
@@ -158,7 +159,7 @@ const getInitialObjectsForUser = (user: PortalUser): SlsObject[] => {
 
 export default function App() {
   // Navigation tabs — start on "memory" if already logged in, else "portal"
-  const [activeTab, setActiveTab] = useState<"memory" | "security" | "transactions" | "microkernel" | "cluster" | "tenants" | "coprocessor" | "dbengine" | "vectorstore" | "portal" | "agents" | "workflows" | "terminal">(() => {
+  const [activeTab, setActiveTab] = useState<"memory" | "security" | "transactions" | "microkernel" | "cluster" | "tenants" | "environments" | "coprocessor" | "dbengine" | "vectorstore" | "portal" | "agents" | "workflows" | "terminal">(() => {
     const saved = localStorage.getItem("sls_current_portal_user");
     return saved ? "memory" : "portal";
   });
@@ -1384,6 +1385,7 @@ export default function App() {
                   { key: "guestruntime", label: "Guest Runtime",     icon: <Play        className="w-3.5 h-3.5" /> },
                   { key: "cluster",      label: "Cluster",           icon: <Network     className="w-3.5 h-3.5" /> },
                   { key: "tenants",      label: "Tenants & Partitions", icon: <Users    className="w-3.5 h-3.5" /> },
+                  { key: "environments", label: "POSIX Environments",   icon: <TerminalSquare className="w-3.5 h-3.5" /> },
                 ],
               },
               {
@@ -1532,6 +1534,10 @@ export default function App() {
 
             {activeTab === "tenants" && (
               <SlsTenantPartitionManager />
+            )}
+
+            {activeTab === "environments" && (
+              <SlsPosixEnvironments />
             )}
 
             {activeTab === "terminal" && (
