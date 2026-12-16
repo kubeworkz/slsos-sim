@@ -78,6 +78,13 @@ async function readBody(res: Response): Promise<any> {
   }
 }
 
+const DESTROY_POLL_INTERVAL_MS = 400;
+const DESTROY_WAIT_TIMEOUT_MS = 15000;
+
+type RefreshResult =
+  | { ok: true; envs: Record<number, EnvRow[]> }
+  | { ok: false; reason: "api-missing" | "error"; message: string };
+
 export default function SlsPosixEnvironments() {
   const [partitions, setPartitions] = useState<PartitionRow[]>([]);
   const [envsByPart, setEnvsByPart] = useState<Record<number, EnvRow[]>>({});
@@ -104,7 +111,7 @@ export default function SlsPosixEnvironments() {
   const consoleBoxRef = useRef<HTMLPreElement | null>(null);
   const drainBusy = useRef(false);
 
-  const refresh = useCallback(async () => {
+  const refresh = useCallback(async (): Promise<RefreshResult> => {
     setLoading(true);
     setFetchError(null);
     try {
@@ -135,12 +142,19 @@ export default function SlsPosixEnvironments() {
       if (missing) {
         setApiMissing(true);
         setEnvsByPart({});
-      } else {
-        setApiMissing(false);
-        setEnvsByPart(next);
+        return {
+          ok: false,
+          reason: "api-missing",
+          message: "Environment API not found on this node (HTTP 404).",
+        };
       }
+      setApiMissing(false);
+      setEnvsByPart(next);
+      return { ok: true, envs: next };
     } catch (e: any) {
-      setFetchError(e?.message || String(e));
+      const message = e?.message || String(e);
+      setFetchError(message);
+      return { ok: false, reason: "error", message };
     } finally {
       setLoading(false);
     }
@@ -241,8 +255,39 @@ export default function SlsPosixEnvironments() {
       if (attached && attached.partition === partition && attached.env.env_id === env.env_id) {
         setAttached(null);
       }
-      setCreateMessage(`Destroyed environment ${env.env_id} in partition ${partition}.`);
-      await refresh();
+      // Destroy is asynchronous: the kernel's environment manager tears the
+      // environment down after the POST returns, so the list can still show
+      // it for a few seconds (seen on nodes 2 and 3). Poll the list until the
+      // environment is gone, with a bounded wait so a stuck teardown cannot
+      // spin forever.
+      const stillListed = (envs: Record<number, EnvRow[]>) =>
+        (envs[partition] || []).some(e => e.env_id === env.env_id);
+      const failRefresh = (message: string) => {
+        setCreateError(
+          `Destroy of environment ${env.env_id} was accepted, but the environment list could not be refreshed: ${message}`,
+        );
+      };
+      let result = await refresh();
+      if (!result.ok) {
+        failRefresh(result.message);
+        return;
+      }
+      const deadline = Date.now() + DESTROY_WAIT_TIMEOUT_MS;
+      while (stillListed(result.envs) && Date.now() < deadline) {
+        await new Promise(resolve => window.setTimeout(resolve, DESTROY_POLL_INTERVAL_MS));
+        result = await refresh();
+        if (!result.ok) {
+          failRefresh(result.message);
+          return;
+        }
+      }
+      if (!stillListed(result.envs)) {
+        setCreateMessage(`Destroyed environment ${env.env_id} in partition ${partition}.`);
+      } else {
+        setCreateError(
+          `Destroy of environment ${env.env_id} was accepted, but the environment is still listed after ${DESTROY_WAIT_TIMEOUT_MS / 1000}s. Refresh to check again.`,
+        );
+      }
     } catch (e: any) {
       setCreateError(e?.message || String(e));
     } finally {
