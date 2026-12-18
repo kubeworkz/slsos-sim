@@ -81,6 +81,19 @@ async function readBody(res: Response): Promise<any> {
 const DESTROY_POLL_INTERVAL_MS = 400;
 const DESTROY_WAIT_TIMEOUT_MS = 15000;
 
+// The shell prints its own prompt into the console stream. Strip those from the
+// scrollback and show one live prompt at the bottom instead, so the cursor sits
+// inside the terminal on a single prompt line.
+const DEFAULT_PROMPT = "root@aerosls:/# ";
+const PROMPT_RE = /root@aerosls:[^\r\n]*?# /g;
+
+function splitPrompts(text: string, lastPrompt: { current: string }): string {
+  return text.replace(PROMPT_RE, match => {
+    lastPrompt.current = match;
+    return "";
+  });
+}
+
 type RefreshResult =
   | { ok: true; envs: Record<number, EnvRow[]> }
   | { ok: false; reason: "api-missing" | "error"; message: string };
@@ -104,11 +117,16 @@ export default function SlsPosixEnvironments() {
   const [consoleText, setConsoleText] = useState("");
   const [consoleError, setConsoleError] = useState<string | null>(null);
   const [inputLine, setInputLine] = useState("");
+  const [prompt, setPrompt] = useState(DEFAULT_PROMPT);
+  const [history, setHistory] = useState<string[]>([]);
+  const [historyIndex, setHistoryIndex] = useState<number | null>(null);
   const [sending, setSending] = useState(false);
   const [sendNote, setSendNote] = useState<string | null>(null);
   const [destroyingId, setDestroyingId] = useState<number | null>(null);
 
-  const consoleBoxRef = useRef<HTMLPreElement | null>(null);
+  const consoleBoxRef = useRef<HTMLDivElement | null>(null);
+  const termInputRef = useRef<HTMLInputElement | null>(null);
+  const promptRef = useRef(DEFAULT_PROMPT);
   const drainBusy = useRef(false);
 
   const refresh = useCallback(async (): Promise<RefreshResult> => {
@@ -173,8 +191,9 @@ export default function SlsPosixEnvironments() {
       } else {
         setConsoleError(null);
         if (j.output) {
-          const piece = j.output;
-          setConsoleText(prev => (prev + piece).slice(-200000));
+          const piece = splitPrompts(j.output, promptRef);
+          if (promptRef.current) setPrompt(prev => (prev === promptRef.current ? prev : promptRef.current));
+          if (piece) setConsoleText(prev => (prev + piece).slice(-200000));
         }
       }
     } catch (e: any) {
@@ -195,7 +214,7 @@ export default function SlsPosixEnvironments() {
   useEffect(() => {
     const el = consoleBoxRef.current;
     if (el) el.scrollTop = el.scrollHeight;
-  }, [consoleText]);
+  }, [consoleText, prompt, inputLine, sendNote, consoleError]);
 
   const handleCreate = async () => {
     setCreateMessage(null);
@@ -301,10 +320,14 @@ export default function SlsPosixEnvironments() {
     setConsoleError(null);
     setSendNote(null);
     setInputLine("");
+    setPrompt(DEFAULT_PROMPT);
+    promptRef.current = DEFAULT_PROMPT;
+    setHistoryIndex(null);
+    window.setTimeout(() => termInputRef.current?.focus(), 0);
   };
 
-  const handleSend = async () => {
-    if (!attached || inputLine === "") return;
+  const handleSend = async (raw: string = inputLine) => {
+    if (!attached || raw === "") return;
     setSending(true);
     setSendNote(null);
     try {
@@ -313,7 +336,7 @@ export default function SlsPosixEnvironments() {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ input: inputLine }),
+          body: JSON.stringify({ input: raw }),
         },
       );
       const j: ConsoleWriteResponse = await readBody(r);
@@ -322,9 +345,12 @@ export default function SlsPosixEnvironments() {
         return;
       }
       if (j.queued === 0) {
-        setSendNote("Not queued: the environment has not drained the previous line yet. Wait a moment and send again.");
+        setSendNote("Not queued: the environment has not drained the previous line yet. Wait a moment and press Enter again.");
       } else {
         setConsoleError(null);
+        setConsoleText(prev => (prev + promptRef.current + raw + "\n").slice(-200000));
+        setHistory(prev => [raw, ...prev.filter(h => h !== raw)].slice(0, 200));
+        setHistoryIndex(null);
         setInputLine("");
         window.setTimeout(() => drainConsole(attached.partition, attached.env.env_id), 300);
       }
@@ -332,6 +358,29 @@ export default function SlsPosixEnvironments() {
       setConsoleError(e?.message || String(e));
     } finally {
       setSending(false);
+    }
+  };
+
+  const handleTerminalKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if (!sending) handleSend(inputLine);
+      return;
+    }
+    if (e.key === "ArrowUp") {
+      if (history.length === 0) return;
+      e.preventDefault();
+      const next = historyIndex === null ? 0 : Math.min(historyIndex + 1, history.length - 1);
+      setHistoryIndex(next);
+      setInputLine(history[next]);
+      return;
+    }
+    if (e.key === "ArrowDown") {
+      if (historyIndex === null) return;
+      e.preventDefault();
+      const next = historyIndex - 1;
+      if (next < 0) { setHistoryIndex(null); setInputLine(""); }
+      else { setHistoryIndex(next); setInputLine(history[next]); }
     }
   };
 
@@ -360,7 +409,7 @@ export default function SlsPosixEnvironments() {
       <p className="text-[11px] text-white/45 leading-relaxed max-w-3xl">
         Launch a Linux-personality POSIX environment in a partition. Each environment is a
         POSIX sidecar pair (<span className="text-white/65">aerosls.posix.&lt;index&gt;</span> and{" "}
-        <span className="text-white/65">drv.ramdisk.&lt;index&gt;</span>) with its own line console.
+        <span className="text-white/65">drv.ramdisk.&lt;index&gt;</span>) with its own terminal console.
         Creating one asks init's environment manager to place it inside the target partition.
       </p>
 
@@ -514,32 +563,37 @@ export default function SlsPosixEnvironments() {
               Detach
             </button>
           </div>
-          <pre ref={consoleBoxRef}
-            className="bg-[#0B0E14] border border-white/5 p-3 h-64 overflow-y-auto text-[11px] leading-relaxed text-cyan-100/90 whitespace-pre-wrap break-words font-mono">
-            {consoleText || "No output yet. Send a line below (for example: ls)."}
-          </pre>
-          {consoleError && (
-            <div className="text-[11px] text-red-400 flex items-start gap-2">
-              <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" /> {consoleError}
+          <div ref={consoleBoxRef}
+            onClick={() => termInputRef.current?.focus()}
+            className="bg-[#0B0E14] border border-white/5 p-3 h-72 overflow-y-auto text-[11px] leading-relaxed text-cyan-100/90 font-mono cursor-text">
+            <pre className="m-0 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">
+              {consoleText || <span className="text-white/30">No output yet. Type a command at the prompt (for example: ls).</span>}
+            </pre>
+            <div className="flex items-start">
+              <span className="text-cyan-400 whitespace-pre shrink-0 select-none">{prompt}</span>
+              <input ref={termInputRef} value={inputLine}
+                onChange={e => setInputLine(e.target.value)}
+                onKeyDown={handleTerminalKeyDown}
+                disabled={sending}
+                spellCheck={false} autoComplete="off" autoCapitalize="off" autoCorrect="off"
+                aria-label="Environment console input"
+                className="flex-1 min-w-0 bg-transparent border-0 p-0 m-0 text-cyan-100 font-mono text-[11px] leading-relaxed outline-none caret-cyan-300 disabled:opacity-50" />
             </div>
-          )}
-          {sendNote && (
-            <div className="text-[11px] text-amber-300">{sendNote}</div>
-          )}
-          <div className="flex gap-2">
-            <input value={inputLine} onChange={e => setInputLine(e.target.value)}
-              onKeyDown={e => { if (e.key === "Enter") handleSend(); }}
-              placeholder="Type a line for the environment (for example: ls)"
-              className="flex-1 bg-transparent border border-white/20 text-white text-xs px-3 py-2 focus:border-cyan-400/50 outline-none font-mono" />
-            <button onClick={handleSend} disabled={sending || inputLine === ""}
-              className="bg-cyan-400 text-[#0B0E14] text-xs font-bold px-5 py-2 hover:bg-cyan-300 transition-colors disabled:opacity-40 disabled:cursor-not-allowed">
-              {sending ? "Sending…" : "Send"}
-            </button>
+            {consoleError && (
+              <div className="text-[11px] text-red-400 flex items-start gap-2 mt-1">
+                <AlertTriangle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" /> {consoleError}
+              </div>
+            )}
+            {sendNote && (
+              <div className="text-[11px] text-amber-300 mt-1">{sendNote}</div>
+            )}
           </div>
-          <div className="text-[10px] text-white/30 leading-relaxed">
-            The kernel console is line-based. Output is drained on every read, so this view shows
-            only new output since the last poll (auto-refresh every 1.5 s). queued=0 means the
-            environment has not drained the previous line yet.
+          <div className="flex items-center justify-between text-[10px] text-white/30 leading-relaxed">
+            <span>
+              Type directly in the terminal. Enter sends the line. Up/Down recalls history.
+              Output is polled every 1.5 s and shows only new bytes.
+            </span>
+            <span>{sending ? "Sending…" : "ready"}</span>
           </div>
         </div>
       )}
