@@ -352,12 +352,22 @@ export default function SlsPosixEnvironments() {
         setHistory(prev => [raw, ...prev.filter(h => h !== raw)].slice(0, 200));
         setHistoryIndex(null);
         setInputLine("");
-        window.setTimeout(() => drainConsole(attached.partition, attached.env.env_id), 300);
+        if (/^\s*exit(\s+-?\d+)?\s*$/.test(raw)) {
+          // `exit` ends the environment's shell; leave the console view.
+          window.setTimeout(() => {
+            refresh();
+            setAttached(null);
+          }, 400);
+        } else {
+          window.setTimeout(() => drainConsole(attached.partition, attached.env.env_id), 300);
+        }
       }
     } catch (e: any) {
       setConsoleError(e?.message || String(e));
     } finally {
       setSending(false);
+      // Keep the caret in the console input after every command.
+      termInputRef.current?.focus();
     }
   };
 
@@ -574,10 +584,10 @@ export default function SlsPosixEnvironments() {
               <input ref={termInputRef} value={inputLine}
                 onChange={e => setInputLine(e.target.value)}
                 onKeyDown={handleTerminalKeyDown}
-                disabled={sending}
+                readOnly={sending}
                 spellCheck={false} autoComplete="off" autoCapitalize="off" autoCorrect="off"
                 aria-label="Environment console input"
-                className="flex-1 min-w-0 bg-transparent border-0 p-0 m-0 text-cyan-100 font-mono text-[11px] leading-relaxed outline-none caret-cyan-300 disabled:opacity-50" />
+                className="flex-1 min-w-0 bg-transparent border-0 p-0 m-0 text-cyan-100 font-mono text-[11px] leading-relaxed outline-none caret-cyan-300" />
             </div>
             {consoleError && (
               <div className="text-[11px] text-red-400 flex items-start gap-2 mt-1">
