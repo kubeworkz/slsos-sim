@@ -180,6 +180,7 @@ export default function SlsPosixEnvironments() {
   const promptRef = useRef(DEFAULT_PROMPT);
   const drainBusy = useRef(false);
   const followConsoleRef = useRef(true);
+  const pendingCaretRef = useRef<number | null>(null);
 
   const refresh = useCallback(async (): Promise<RefreshResult> => {
     setLoading(true);
@@ -318,6 +319,7 @@ export default function SlsPosixEnvironments() {
     const start = active ? (el?.selectionStart ?? inputLine.length) : inputLine.length;
     const end = active ? (el?.selectionEnd ?? start) : start;
     const next = inputLine.slice(0, start) + cleaned + inputLine.slice(end);
+    if (next !== inputLine) pendingCaretRef.current = start + cleaned.length;
     setInputLine(next);
     setConsoleNotice(null);
     focusInputAt(start + cleaned.length);
@@ -349,7 +351,9 @@ export default function SlsPosixEnvironments() {
       setConsoleNotice("Clipboard access was refused. Use Ctrl+X or the browser menu.");
       return;
     }
-    setInputLine(prev => prev.slice(0, selection.start) + prev.slice(selection.end));
+    const next = inputLine.slice(0, selection.start) + inputLine.slice(selection.end);
+    if (next !== inputLine) pendingCaretRef.current = selection.start;
+    setInputLine(next);
     focusInputAt(selection.start);
     setConsoleNotice("Cut selection from input.");
   };
@@ -466,6 +470,17 @@ export default function SlsPosixEnvironments() {
       window.removeEventListener("scroll", closeOnViewportChange, true);
     };
   }, [contextMenu]);
+
+  useEffect(() => {
+    const pos = pendingCaretRef.current;
+    if (pos === null) return;
+    pendingCaretRef.current = null;
+    const el = termInputRef.current;
+    if (!el) return;
+    el.focus();
+    const clamped = Math.min(pos, el.value.length);
+    el.setSelectionRange(clamped, clamped);
+  }, [inputLine]);
 
   useEffect(() => {
     const el = consoleBoxRef.current;
@@ -854,7 +869,7 @@ export default function SlsPosixEnvironments() {
               termInputRef.current?.focus();
             }}
             className="bg-[#0B0E14] border border-white/5 p-3 h-72 overflow-y-auto scrollbar-thin text-[11px] leading-relaxed text-cyan-100/90 font-mono cursor-text">
-            <pre ref={outputRef} className="m-0 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">
+            <pre ref={outputRef} tabIndex={0} className="m-0 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed outline-none select-text">
               {consoleText || <span className="text-white/30">No output yet. Type a command at the prompt (for example: ls).</span>}
             </pre>
             <div className="flex items-start">
