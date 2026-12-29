@@ -64,6 +64,14 @@ interface AttachedConsole {
   env: EnvRow;
 }
 
+interface ConsoleContextMenu {
+  x: number;
+  y: number;
+  selectedText: string;
+  inputStart: number;
+  inputEnd: number;
+}
+
 function okStr(v: unknown): boolean {
   return v === "true";
 }
@@ -76,6 +84,44 @@ async function readBody(res: Response): Promise<any> {
   } catch {
     return { error: text };
   }
+}
+
+async function writeClipboardText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // Fall through to the older copy path when clipboard permission is refused.
+  }
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  try {
+    const area = document.createElement("textarea");
+    area.value = text;
+    area.setAttribute("readonly", "");
+    area.style.position = "fixed";
+    area.style.top = "-1000px";
+    area.style.opacity = "0";
+    document.body.appendChild(area);
+    area.select();
+    const copied = document.execCommand("copy");
+    area.remove();
+    previousFocus?.focus();
+    return copied;
+  } catch {
+    previousFocus?.focus();
+    return false;
+  }
+}
+
+async function readClipboardText(): Promise<string | null> {
+  try {
+    if (navigator.clipboard?.readText) return await navigator.clipboard.readText();
+  } catch {
+    // Permission refused: caller tells the user to use the native paste path.
+  }
+  return null;
 }
 
 const DESTROY_POLL_INTERVAL_MS = 400;
@@ -123,11 +169,17 @@ export default function SlsPosixEnvironments() {
   const [sending, setSending] = useState(false);
   const [sendNote, setSendNote] = useState<string | null>(null);
   const [destroyingId, setDestroyingId] = useState<number | null>(null);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const [consoleNotice, setConsoleNotice] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<ConsoleContextMenu | null>(null);
 
   const consoleBoxRef = useRef<HTMLDivElement | null>(null);
+  const outputRef = useRef<HTMLPreElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
   const termInputRef = useRef<HTMLInputElement | null>(null);
   const promptRef = useRef(DEFAULT_PROMPT);
   const drainBusy = useRef(false);
+  const followConsoleRef = useRef(true);
 
   const refresh = useCallback(async (): Promise<RefreshResult> => {
     setLoading(true);
@@ -211,9 +263,219 @@ export default function SlsPosixEnvironments() {
     return () => window.clearInterval(id);
   }, [attached, drainConsole]);
 
+  const isConsoleAtBottom = (el: HTMLDivElement) =>
+    el.scrollHeight - el.scrollTop - el.clientHeight <= 24;
+
+  const handleConsoleScroll = () => {
+    const el = consoleBoxRef.current;
+    if (!el) return;
+    const atBottom = isConsoleAtBottom(el);
+    followConsoleRef.current = atBottom;
+    if (atBottom) setShowJumpToLatest(false);
+  };
+
+  const jumpConsoleToBottom = () => {
+    const el = consoleBoxRef.current;
+    if (!el) return;
+    followConsoleRef.current = true;
+    setShowJumpToLatest(false);
+    el.scrollTop = el.scrollHeight;
+  };
+
+  const getInputSelection = () => {
+    const el = termInputRef.current;
+    if (!el || document.activeElement !== el) return { start: 0, end: 0, text: "" };
+    const start = el.selectionStart ?? 0;
+    const end = el.selectionEnd ?? start;
+    const hasRange = end > start;
+    return { start, end, text: hasRange ? inputLine.slice(start, end) : "" };
+  };
+
+  const getSelectedConsoleText = () => {
+    const inputSel = getInputSelection();
+    if (inputSel.text) return inputSel.text;
+    const sel = window.getSelection();
+    if (sel && sel.toString() && sel.anchorNode && consoleBoxRef.current?.contains(sel.anchorNode)) {
+      return sel.toString();
+    }
+    return "";
+  };
+
+  const focusInputAt = (pos: number) => {
+    const el = termInputRef.current;
+    if (!el) return;
+    window.setTimeout(() => {
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    }, 0);
+  };
+
+  const insertTextIntoInput = (raw: string) => {
+    if (sending) return;
+    const cleaned = raw.replace(/\r\n?|\n/g, " ");
+    const el = termInputRef.current;
+    const active = document.activeElement === el;
+    const start = active ? (el?.selectionStart ?? inputLine.length) : inputLine.length;
+    const end = active ? (el?.selectionEnd ?? start) : start;
+    const next = inputLine.slice(0, start) + cleaned + inputLine.slice(end);
+    setInputLine(next);
+    setConsoleNotice(null);
+    focusInputAt(start + cleaned.length);
+  };
+
+  const handleCopySelection = async (textOverride?: string) => {
+    const selected = textOverride ?? getSelectedConsoleText();
+    setContextMenu(null);
+    if (!selected) {
+      setConsoleNotice("Select console text to copy.");
+      return;
+    }
+    const copied = await writeClipboardText(selected);
+    setConsoleNotice(copied
+      ? "Copied selection to clipboard."
+      : "Clipboard access was refused. Use Ctrl+C or the browser menu.");
+  };
+
+  const handleCutSelection = async (range?: { start: number; end: number }) => {
+    const selection = range ?? getInputSelection();
+    setContextMenu(null);
+    if (selection.end <= selection.start) {
+      setConsoleNotice("Select input text to cut.");
+      return;
+    }
+    const selected = inputLine.slice(selection.start, selection.end);
+    const copied = await writeClipboardText(selected);
+    if (!copied) {
+      setConsoleNotice("Clipboard access was refused. Use Ctrl+X or the browser menu.");
+      return;
+    }
+    setInputLine(prev => prev.slice(0, selection.start) + prev.slice(selection.end));
+    focusInputAt(selection.start);
+    setConsoleNotice("Cut selection from input.");
+  };
+
+  const handlePasteFromClipboard = async () => {
+    setContextMenu(null);
+    const text = await readClipboardText();
+    if (text === null) {
+      setConsoleNotice("Clipboard paste was refused. Use Ctrl+V or the browser menu.");
+      return;
+    }
+    insertTextIntoInput(text);
+  };
+
+  const handleInputPaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    if (sending) return;
+    e.preventDefault();
+    insertTextIntoInput(e.clipboardData.getData("text/plain"));
+  };
+
+  const handleConsoleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey) return;
+    const key = e.key.toLowerCase();
+    if (key === "c") {
+      const selected = getSelectedConsoleText();
+      if (!selected) return;
+      e.preventDefault();
+      void handleCopySelection(selected);
+      return;
+    }
+    if (key === "x") {
+      const selection = getInputSelection();
+      if (selection.end <= selection.start) return;
+      e.preventDefault();
+      void handleCutSelection(selection);
+      return;
+    }
+    if (key === "v") {
+      if (e.target === termInputRef.current) return;
+      e.preventDefault();
+      void handlePasteFromClipboard();
+    }
+  };
+
+  const handleConsoleContextMenu = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const input = termInputRef.current;
+    const clickedInput = e.target instanceof HTMLInputElement && e.target === input;
+    let selectedText = "";
+    let inputStart = 0;
+    let inputEnd = 0;
+    if (clickedInput) {
+      inputStart = input?.selectionStart ?? 0;
+      inputEnd = input?.selectionEnd ?? inputStart;
+      if (inputEnd > inputStart) selectedText = inputLine.slice(inputStart, inputEnd);
+    }
+    if (!selectedText) {
+      const sel = window.getSelection();
+      if (sel && sel.toString() && sel.anchorNode && consoleBoxRef.current?.contains(sel.anchorNode)) {
+        selectedText = sel.toString();
+      }
+    }
+    setContextMenu({
+      x: Math.max(8, Math.min(e.clientX, window.innerWidth - 188)),
+      y: Math.max(8, Math.min(e.clientY, window.innerHeight - 198)),
+      selectedText,
+      inputStart,
+      inputEnd,
+    });
+  };
+
+  const selectAllConsoleOutput = () => {
+    setContextMenu(null);
+    const pre = outputRef.current;
+    if (!pre || !consoleText) {
+      setConsoleNotice("No console output to select.");
+      return;
+    }
+    const range = document.createRange();
+    range.selectNodeContents(pre);
+    const selection = window.getSelection();
+    if (!selection) return;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    setConsoleNotice("Selected all console output.");
+  };
+
+  const clearConsoleOutput = () => {
+    setContextMenu(null);
+    setConsoleText("");
+    setConsoleNotice(null);
+    followConsoleRef.current = true;
+    setShowJumpToLatest(false);
+  };
+
+  useEffect(() => {
+    if (!contextMenu) return;
+    const closeOnPointer = (e: PointerEvent) => {
+      if (menuRef.current && e.target instanceof Node && menuRef.current.contains(e.target)) return;
+      setContextMenu(null);
+    };
+    const closeOnKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setContextMenu(null);
+    };
+    const closeOnViewportChange = () => setContextMenu(null);
+    window.addEventListener("pointerdown", closeOnPointer);
+    window.addEventListener("keydown", closeOnKey);
+    window.addEventListener("resize", closeOnViewportChange);
+    window.addEventListener("scroll", closeOnViewportChange, true);
+    return () => {
+      window.removeEventListener("pointerdown", closeOnPointer);
+      window.removeEventListener("keydown", closeOnKey);
+      window.removeEventListener("resize", closeOnViewportChange);
+      window.removeEventListener("scroll", closeOnViewportChange, true);
+    };
+  }, [contextMenu]);
+
   useEffect(() => {
     const el = consoleBoxRef.current;
-    if (el) el.scrollTop = el.scrollHeight;
+    if (!el) return;
+    if (followConsoleRef.current) {
+      el.scrollTop = el.scrollHeight;
+      setShowJumpToLatest(false);
+    } else if (el.scrollHeight > el.clientHeight + 1) {
+      setShowJumpToLatest(true);
+    }
   }, [consoleText, prompt, inputLine, sendNote, consoleError]);
 
   const handleCreate = async () => {
@@ -323,6 +585,10 @@ export default function SlsPosixEnvironments() {
     setPrompt(DEFAULT_PROMPT);
     promptRef.current = DEFAULT_PROMPT;
     setHistoryIndex(null);
+    followConsoleRef.current = true;
+    setShowJumpToLatest(false);
+    setConsoleNotice(null);
+    setContextMenu(null);
     window.setTimeout(() => termInputRef.current?.focus(), 0);
   };
 
@@ -330,6 +596,8 @@ export default function SlsPosixEnvironments() {
     if (!attached || raw === "") return;
     setSending(true);
     setSendNote(null);
+    setConsoleNotice(null);
+    setContextMenu(null);
     try {
       const r = await authFetch(
         `/api/partition/${attached.partition}/env/${attached.env.env_id}/console`,
@@ -348,6 +616,8 @@ export default function SlsPosixEnvironments() {
         setSendNote("Not queued: the environment has not drained the previous line yet. Wait a moment and press Enter again.");
       } else {
         setConsoleError(null);
+        followConsoleRef.current = true;
+        setShowJumpToLatest(false);
         setConsoleText(prev => (prev + promptRef.current + raw + "\n").slice(-200000));
         setHistory(prev => [raw, ...prev.filter(h => h !== raw)].slice(0, 200));
         setHistoryIndex(null);
@@ -562,7 +832,10 @@ export default function SlsPosixEnvironments() {
 
       {/* Console */}
       {attached && (
-        <div className="border border-cyan-400/25 bg-[#0F1219] p-5 space-y-3">
+        <div
+          className="border border-cyan-400/25 bg-[#0F1219] p-5 space-y-3"
+          onKeyDown={handleConsoleKeyDown}
+        >
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2 text-xs font-bold text-white uppercase tracking-wider">
               <TerminalSquare className="w-3.5 h-3.5 text-cyan-400" />
@@ -573,10 +846,15 @@ export default function SlsPosixEnvironments() {
               Detach
             </button>
           </div>
+          <div className="relative" onContextMenu={handleConsoleContextMenu}>
           <div ref={consoleBoxRef}
-            onClick={() => termInputRef.current?.focus()}
-            className="bg-[#0B0E14] border border-white/5 p-3 h-72 overflow-y-auto text-[11px] leading-relaxed text-cyan-100/90 font-mono cursor-text">
-            <pre className="m-0 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">
+            onScroll={handleConsoleScroll}
+            onClick={() => {
+              if (window.getSelection()?.toString()) return;
+              termInputRef.current?.focus();
+            }}
+            className="bg-[#0B0E14] border border-white/5 p-3 h-72 overflow-y-auto scrollbar-thin text-[11px] leading-relaxed text-cyan-100/90 font-mono cursor-text">
+            <pre ref={outputRef} className="m-0 whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed">
               {consoleText || <span className="text-white/30">No output yet. Type a command at the prompt (for example: ls).</span>}
             </pre>
             <div className="flex items-start">
@@ -584,6 +862,7 @@ export default function SlsPosixEnvironments() {
               <input ref={termInputRef} value={inputLine}
                 onChange={e => setInputLine(e.target.value)}
                 onKeyDown={handleTerminalKeyDown}
+                onPaste={handleInputPaste}
                 readOnly={sending}
                 spellCheck={false} autoComplete="off" autoCapitalize="off" autoCorrect="off"
                 aria-label="Environment console input"
@@ -598,9 +877,77 @@ export default function SlsPosixEnvironments() {
               <div className="text-[11px] text-amber-300 mt-1">{sendNote}</div>
             )}
           </div>
+          {showJumpToLatest && (
+            <button
+              type="button"
+              onClick={jumpConsoleToBottom}
+              className="absolute bottom-3 right-4 z-10 flex items-center gap-1 border border-cyan-400/40 bg-[#0F1219] px-2.5 py-1 text-[10px] font-mono text-cyan-300 shadow-lg hover:bg-cyan-400/10"
+            >
+              Jump to latest ↓
+            </button>
+          )}
+          {contextMenu && (
+            <div
+              ref={menuRef}
+              role="menu"
+              style={{ left: contextMenu.x, top: contextMenu.y }}
+              className="fixed z-50 min-w-[170px] border border-cyan-400/30 bg-[#0F1219] p-1 text-[10px] font-mono text-white shadow-xl"
+            >
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!contextMenu.selectedText}
+                onClick={() => void handleCopySelection(contextMenu.selectedText)}
+                className="w-full text-left px-2.5 py-1.5 hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed"
+              >
+                Copy
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={contextMenu.inputEnd <= contextMenu.inputStart}
+                onClick={() => void handleCutSelection({ start: contextMenu.inputStart, end: contextMenu.inputEnd })}
+                className="w-full text-left px-2.5 py-1.5 hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed"
+              >
+                Cut
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => void handlePasteFromClipboard()}
+                className="w-full text-left px-2.5 py-1.5 hover:bg-white/10"
+              >
+                Paste
+              </button>
+              <div className="my-1 border-t border-white/10" />
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!consoleText}
+                onClick={selectAllConsoleOutput}
+                className="w-full text-left px-2.5 py-1.5 hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed"
+              >
+                Select all
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                disabled={!consoleText}
+                onClick={clearConsoleOutput}
+                className="w-full text-left px-2.5 py-1.5 hover:bg-white/10 disabled:opacity-30 disabled:cursor-not-allowed"
+              >
+                Clear console
+              </button>
+            </div>
+          )}
+          </div>
+          {consoleNotice && (
+            <div className="text-[10px] text-cyan-300/80">{consoleNotice}</div>
+          )}
           <div className="flex items-center justify-between text-[10px] text-white/30 leading-relaxed">
             <span>
               Type directly in the terminal. Enter sends the line. Up/Down recalls history.
+              Right-click for Copy, Cut, Paste, Select all, or Clear console. Ctrl/Cmd+C, X, V work too.
               Output is polled every 1.5 s and shows only new bytes.
             </span>
             <span>{sending ? "Sending…" : "ready"}</span>
